@@ -480,6 +480,18 @@ class ChangeApplier
     }
 
     /**
+     * Queue a DOI metadata update for one published submission (already-registered DOIs only).
+     */
+    public function depositSubmission(int $submissionId): array
+    {
+        $submission = $this->getSubmission($submissionId);
+        return [
+            'submissionId' => (int) $submission->getId(),
+            'deposit' => $this->deposit($submission),
+        ];
+    }
+
+    /**
      * Reindex and mark DOIs stale, so the registration agency gets the update.
      */
     protected function afterChange(Submission $submission): void

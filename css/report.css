@@ -108,6 +108,17 @@ body {
 	border-radius: 3px;
 }
 
+.rg-progress-text {
+	flex: 1;
+}
+
+.rg button.ir-stop {
+	margin-left: auto;
+	padding: 3px 10px;
+	border-color: #c89d28;
+	color: #7c4d00;
+}
+
 .rg-spinner {
 	width: 14px;
 	height: 14px;
@@ -604,4 +615,29 @@ body {
 
 .ir-rejected li {
 	margin: 3px 0;
+}
+
+.ir-check-inline {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	font-size: 13px;
+	color: #444;
+	cursor: pointer;
+}
+
+.ir-stale {
+	border-left-color: #d9822b;
+	background: #fffaf0;
+}
+
+.ir-redeposit {
+	margin: 8px 0 4px;
+}
+
+.ir-table-more {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin-top: 8px;
 }

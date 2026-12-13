@@ -35,7 +35,7 @@ class IndexingReadinessHandler extends Handler
         parent::__construct();
         $this->addRoleAssignment(
             [Role::ROLE_ID_SITE_ADMIN, Role::ROLE_ID_MANAGER],
-            ['index', 'data', 'pdf', 'apply', 'history', 'rollback']
+            ['index', 'data', 'pdf', 'apply', 'history', 'rollback', 'deposit']
         );
     }
 
@@ -78,6 +78,7 @@ class IndexingReadinessHandler extends Handler
             'irConfigJson' => json_encode([
                 'dataUrl' => $url('data'),
                 'applyUrl' => $url('apply'),
+                'depositUrl' => $url('deposit'),
                 'historyUrl' => $url('history'),
                 'rollbackUrl' => $url('rollback'),
                 'pdfjsUrl' => $this->plugin->getAssetUrl('lib/pdfjs/pdf.min.js'),
@@ -103,6 +104,10 @@ class IndexingReadinessHandler extends Handler
             @set_time_limit(300);
         }
         $this->closeSession();
+
+        if ($request->getUserVar('meta')) {
+            return $this->json((new ReadinessCollector($request))->collectMeta());
+        }
 
         $submissionIdsParam = $request->getUserVar('submissionIds');
         $submissionIdParam = $request->getUserVar('submissionId');
@@ -223,6 +228,31 @@ class IndexingReadinessHandler extends Handler
             return $this->json(['error' => $e->getMessage()], 400);
         } catch (\Throwable $e) {
             error_log('indexingReadiness rollback: ' . $e);
+            return $this->json(['error' => __('plugins.generic.indexingReadiness.error.server', ['message' => $e->getMessage()])], 500);
+        }
+        return $this->json($result);
+    }
+
+    /**
+     * Queue a DOI metadata update for one published submission (POST, JSON body).
+     *
+     * @param array $args
+     * @param Request $request
+     */
+    public function deposit($args, $request)
+    {
+        if ($error = $this->checkPost($request)) {
+            return $error;
+        }
+        $this->closeSession();
+        $body = $this->jsonBody();
+        $applier = $this->makeApplier($request);
+        try {
+            $result = $applier->depositSubmission((int) ($body['submissionId'] ?? 0));
+        } catch (\InvalidArgumentException $e) {
+            return $this->json(['error' => $e->getMessage()], 400);
+        } catch (\Throwable $e) {
+            error_log('indexingReadiness deposit: ' . $e);
             return $this->json(['error' => __('plugins.generic.indexingReadiness.error.server', ['message' => $e->getMessage()])], 500);
         }
         return $this->json($result);

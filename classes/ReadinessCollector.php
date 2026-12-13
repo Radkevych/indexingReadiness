@@ -51,6 +51,33 @@ class ReadinessCollector
     }
 
     /**
+     * Lightweight snapshot metadata used by the frontend to detect whether
+     * published submissions changed in OJS since the browser cache was saved.
+     */
+    public function collectMeta(): array
+    {
+        try {
+            $row = $this->baseSubmissionCollector()
+                ->getQueryBuilder()
+                ->select([])
+                ->selectRaw('COUNT(s.submission_id) AS total, MAX(s.last_modified) AS latest_modified, MAX(po.date_published) AS latest_published')
+                ->reorder()
+                ->first();
+            return [
+                'total' => (int) ($row->total ?? 0),
+                'latestModified' => (string) ($row->latest_modified ?? ''),
+                'latestPublished' => (string) ($row->latest_published ?? ''),
+            ];
+        } catch (\Throwable $e) {
+            return [
+                'total' => $this->baseSubmissionCollector()->getCount(),
+                'latestModified' => '',
+                'latestPublished' => '',
+            ];
+        }
+    }
+
+    /**
      * Collect journal settings and published articles (all, a paginated slice,
      * or a specific list of submission IDs).
      */
@@ -59,13 +86,15 @@ class ReadinessCollector
         if ($submissionIds !== null) {
             return [
                 'articles' => $this->collectArticlesByIds($submissionIds),
+                'meta' => $this->collectMeta(),
             ];
         }
 
         if ($limit !== null) {
             $limit = max(1, $limit);
             $offset = max(0, $offset);
-            $total = $this->baseSubmissionCollector()->getCount();
+            $meta = $this->collectMeta();
+            $total = $meta['total'];
             $fetchedCount = 0;
             $articles = $this->collectArticles($limit, $offset, $fetchedCount);
             $payload = [
@@ -79,6 +108,7 @@ class ReadinessCollector
                 $payload = [
                     'generatedAt' => date('c'),
                     'journal' => $this->collectJournal(),
+                    'meta' => $meta,
                 ] + $payload;
             }
             return $payload;
@@ -87,6 +117,7 @@ class ReadinessCollector
         return [
             'generatedAt' => date('c'),
             'journal' => $this->collectJournal(),
+            'meta' => $this->collectMeta(),
             'articles' => $this->collectArticles(),
         ];
     }
