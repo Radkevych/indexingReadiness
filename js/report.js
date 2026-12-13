@@ -950,7 +950,7 @@
 	}
 
 	async function applyFor(ids) {
-		var okCount = 0, skipCount = 0, errors = 0, dep = { queued: 0, unregistered: 0, stale: 0 };
+		var okCount = 0, skipCount = 0, errors = 0, dep = { queued: 0, unregistered: 0, stale: 0 }, changedIds = [];
 		for (var i = 0; i < ids.length; i++) {
 			var a = state.data.articles.filter(function (x) { return x.id === ids[i]; })[0];
 			var ops = a ? buildOps(a) : [];
@@ -962,6 +962,7 @@
 				okCount += (r.applied || []).length;
 				skipCount += (r.skipped || []).length;
 				if ((r.applied || []).length) {
+					changedIds.push(a.id);
 					delete state.proposals[a.id];
 					if (r.deposit === 'queued') { dep.queued++; }
 					else if (r.deposit === 'unregistered') { dep.unregistered++; }
@@ -972,7 +973,9 @@
 				errors++;
 			}
 		}
-		await reloadData();
+		if (changedIds.length) {
+			await refreshArticles(changedIds);
+		}
 		await loadHistory().catch(function () { state.history = null; });
 		state.notice = L('Записано значень: ', 'Values saved: ') + okCount
 			+ (skipCount ? L('; пропущено: ', '; skipped: ') + skipCount : '')
@@ -989,14 +992,61 @@
 		var dep = { queued: r.deposit === 'queued' ? 1 : 0, unregistered: r.deposit === 'unregistered' ? 1 : 0, stale: 0 };
 		state.notice = L('Повернуто полів: ', 'Fields restored: ') + (r.restored || []).length
 			+ ((r.kept || []).length ? L('; залишено без змін (поле пізніше змінено вручну): ', '; left unchanged (the field was edited manually later): ') + r.kept.length : '') + '. ' + depositSummary(dep);
-		await reloadData();
+		if (r.submissionId) {
+			await refreshArticles([r.submissionId]);
+		} else {
+			await reloadData();
+		}
 		await loadHistory();
 	}
 
-	function reloadData() {
-		return fetch(cfg.dataUrl, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
-			.then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })
-			.then(function (d) { state.data = d; });
+	var DATA_BATCH = 60;
+
+	function appendQuery(url, query) {
+		return url + (url.indexOf('?') === -1 ? '?' : '&') + query;
+	}
+
+	function setInitialLoadingText(text) {
+		var el = app.querySelector('.rg-muted');
+		if (el && !state.data) { el.textContent = text; }
+	}
+
+	async function refreshArticles(ids) {
+		if (!ids.length || !state.data || !Array.isArray(state.data.articles) || ids.length > 25) {
+			return reloadData();
+		}
+		var url = appendQuery(cfg.dataUrl, 'submissionIds=' + ids.join(','));
+		var r = await fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+		if (!r.ok) { return reloadData(); }
+		var res = await r.json();
+		if (!Array.isArray(res.articles)) { return reloadData(); }
+		var byId = {};
+		res.articles.forEach(function (a) { byId[a.id] = a; });
+		state.data.articles = state.data.articles.map(function (a) { return byId[a.id] || a; });
+	}
+
+	async function reloadData() {
+		var offset = 0;
+		var first = null;
+		var articles = [];
+		while (true) {
+			var url = appendQuery(cfg.dataUrl, 'limit=' + DATA_BATCH + '&offset=' + offset);
+			var r = await fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+			if (!r.ok) { throw new Error('HTTP ' + r.status); }
+			var chunk = await r.json();
+			if (!first) { first = chunk; }
+			if (Array.isArray(chunk.articles)) {
+				Array.prototype.push.apply(articles, chunk.articles);
+			}
+			if (chunk.total > 0 && chunk.hasMore) {
+				setInitialLoadingText(L('Завантаження даних про статті… ', 'Loading article data… ') + articles.length + ' / ' + chunk.total);
+				offset += DATA_BATCH;
+			} else {
+				break;
+			}
+		}
+		first.articles = articles;
+		state.data = first;
 	}
 
 	// ------------------------------------------------------------------

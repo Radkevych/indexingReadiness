@@ -18,7 +18,10 @@ use APP\facades\Repo;
 use APP\issue\Issue;
 use APP\journal\Journal;
 use APP\plugins\generic\indexingReadiness\IndexingReadinessPlugin;
+use APP\submission\Collector as SubmissionCollector;
 use APP\submission\Submission;
+use Illuminate\Support\Facades\DB;
+use PKP\config\Config;
 use PKP\context\Context;
 use PKP\core\PKPApplication;
 use PKP\db\DAORegistry;
@@ -33,13 +36,54 @@ class ReadinessCollector
     /** @var array<int, ?Issue> */
     protected array $issueCache = [];
 
+    /** @var array<int, array{mimetype: string, path: string}> */
+    protected array $galleyFileCache = [];
+
+    /** @var array<string, array<string, string>> */
+    protected array $rorNamesCache = [];
+
+    protected string $filesDir = '';
+
     public function __construct(protected Request $request)
     {
         $this->context = $request->getContext();
+        $this->filesDir = rtrim((string) Config::getVar('files', 'files_dir'), "/\\");
     }
 
-    public function collect(): array
+    /**
+     * Collect journal settings and published articles (all, a paginated slice,
+     * or a specific list of submission IDs).
+     */
+    public function collect(?int $limit = null, int $offset = 0, ?array $submissionIds = null): array
     {
+        if ($submissionIds !== null) {
+            return [
+                'articles' => $this->collectArticlesByIds($submissionIds),
+            ];
+        }
+
+        if ($limit !== null) {
+            $limit = max(1, $limit);
+            $offset = max(0, $offset);
+            $total = $this->baseSubmissionCollector()->getCount();
+            $fetchedCount = 0;
+            $articles = $this->collectArticles($limit, $offset, $fetchedCount);
+            $payload = [
+                'articles' => $articles,
+                'total' => $total,
+                'offset' => $offset,
+                'limit' => $limit,
+                'hasMore' => $fetchedCount > 0 && ($offset + $fetchedCount) < $total,
+            ];
+            if ($offset === 0) {
+                $payload = [
+                    'generatedAt' => date('c'),
+                    'journal' => $this->collectJournal(),
+                ] + $payload;
+            }
+            return $payload;
+        }
+
         return [
             'generatedAt' => date('c'),
             'journal' => $this->collectJournal(),
@@ -102,14 +146,56 @@ class ReadinessCollector
         ];
     }
 
-    protected function collectArticles(): array
+    protected function baseSubmissionCollector(): SubmissionCollector
     {
-        $submissions = Repo::submission()
+        return Repo::submission()
             ->getCollector()
             ->filterByContextIds([(int) $this->context->getId()])
             ->filterByStatus([Submission::STATUS_PUBLISHED])
-            ->orderBy(\APP\submission\Collector::ORDERBY_DATE_PUBLISHED)
-            ->getMany();
+            ->orderBy(SubmissionCollector::ORDERBY_DATE_PUBLISHED);
+    }
+
+    protected function collectArticles(?int $limit = null, int $offset = 0, ?int &$fetchedCount = null): array
+    {
+        $collector = $this->baseSubmissionCollector();
+        if ($limit !== null) {
+            $collector->limit($limit)->offset($offset);
+        }
+
+        $submissions = $collector->getMany()->all();
+        $fetchedCount = count($submissions);
+        return $this->collectSubmissions($submissions);
+    }
+
+    /**
+     * Collect metadata only for the given published submission IDs.
+     *
+     * @param int[] $submissionIds
+     */
+    protected function collectArticlesByIds(array $submissionIds): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $submissionIds), fn (int $id): bool => $id > 0)));
+        if (!$ids) {
+            return [];
+        }
+
+        $submissions = $this->baseSubmissionCollector()
+            ->filterBySubmissionIds($ids)
+            ->getMany()
+            ->all();
+
+        return $this->collectSubmissions($submissions);
+    }
+
+    /**
+     * Preload bulk galley file records and ROR names for a batch of submissions
+     * before formatting each article, eliminating per-row N+1 DB queries.
+     *
+     * @param Submission[] $submissions
+     */
+    protected function collectSubmissions(array $submissions): array
+    {
+        $this->preloadBatchRelations($submissions);
 
         $articles = [];
         foreach ($submissions as $submission) {
@@ -127,6 +213,78 @@ class ReadinessCollector
             }
         }
         return $articles;
+    }
+
+    /**
+     * Batch-load galley files and ROR organization names for a slice of submissions.
+     *
+     * @param Submission[] $submissions
+     */
+    protected function preloadBatchRelations(array $submissions): void
+    {
+        $submissionFileIds = [];
+        $rorUrls = [];
+
+        foreach ($submissions as $submission) {
+            $publication = $submission->getCurrentPublication();
+            if (!$publication) {
+                continue;
+            }
+            foreach ($publication->getData('galleys') ?? [] as $galley) {
+                $fileId = (int) ($galley->getData('submissionFileId') ?? 0);
+                if ($fileId > 0 && !isset($this->galleyFileCache[$fileId])) {
+                    $submissionFileIds[$fileId] = $fileId;
+                }
+            }
+            foreach ($publication->getData('authors') ?? [] as $author) {
+                foreach ($author->getAffiliations() as $affiliation) {
+                    $ror = trim((string) ($affiliation->getRor() ?? ''));
+                    if ($ror !== '' && !array_key_exists($ror, $this->rorNamesCache)) {
+                        $rorUrls[$ror] = $ror;
+                    }
+                }
+            }
+        }
+
+        if ($submissionFileIds) {
+            foreach (array_chunk(array_values($submissionFileIds), 500) as $chunk) {
+                $rows = DB::table('submission_files as sf')
+                    ->join('files as f', 'sf.file_id', '=', 'f.file_id')
+                    ->whereIn('sf.submission_file_id', $chunk)
+                    ->select('sf.submission_file_id', 'f.path', 'f.mimetype')
+                    ->get();
+                foreach ($rows as $row) {
+                    $this->galleyFileCache[(int) $row->submission_file_id] = [
+                        'mimetype' => (string) $row->mimetype,
+                        'path' => (string) $row->path,
+                    ];
+                }
+            }
+        }
+
+        if ($rorUrls) {
+            foreach ($rorUrls as $rorUrl) {
+                $this->rorNamesCache[$rorUrl] = [];
+            }
+            try {
+                foreach (array_chunk(array_values($rorUrls), 500) as $chunk) {
+                    $rows = DB::table('rors as r')
+                        ->join('ror_settings as rs', 'r.ror_id', '=', 'rs.ror_id')
+                        ->whereIn('r.ror', $chunk)
+                        ->where('rs.setting_name', '=', 'name')
+                        ->select('r.ror', 'rs.locale', 'rs.setting_value')
+                        ->get();
+                    foreach ($rows as $row) {
+                        $name = trim((string) $row->setting_value);
+                        if ($name !== '') {
+                            $this->rorNamesCache[(string) $row->ror][(string) $row->locale] = $name;
+                        }
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Ignore if ROR tables are unavailable
+            }
+        }
     }
 
     protected function collectArticle(Submission $submission): ?array
@@ -185,12 +343,17 @@ class ReadinessCollector
                 if ($display === '' && !$names) {
                     continue;
                 }
+                $ror = trim((string) ($affiliation->getRor() ?? ''));
                 $rorNames = [];
-                $rorObject = $affiliation->getRorObject();
-                if ($rorObject) {
-                    foreach ((array) ($rorObject->getName() ?? []) as $locale => $name) {
-                        if (trim((string) $name) !== '') {
-                            $rorNames[$locale] = trim((string) $name);
+                if ($ror !== '' && isset($this->rorNamesCache[$ror])) {
+                    $rorNames = $this->rorNamesCache[$ror];
+                } elseif ($ror !== '') {
+                    $rorObject = $affiliation->getRorObject();
+                    if ($rorObject) {
+                        foreach ((array) ($rorObject->getName() ?? []) as $locale => $name) {
+                            if (trim((string) $name) !== '') {
+                                $rorNames[$locale] = trim((string) $name);
+                            }
                         }
                     }
                 }
@@ -221,23 +384,37 @@ class ReadinessCollector
             $doiStatus = (int) $doiObject->getStatus();
         }
 
-        $fileService = app()->get('file');
+        $fileService = null;
         $galleys = [];
         foreach ($publication->getData('galleys') ?? [] as $galley) {
             $mimetype = '';
             $size = null;
-            $fileId = $galley->getData('submissionFileId');
-            if ($fileId) {
-                $submissionFile = Repo::submissionFile()->get((int) $fileId);
-                if ($submissionFile) {
-                    $mimetype = (string) $submissionFile->getData('mimetype');
-                    try {
-                        $file = $fileService->get($submissionFile->getData('fileId'));
-                        if ($file && $fileService->fs->has($file->path)) {
-                            $size = (int) $fileService->fs->fileSize($file->path);
+            $fileId = (int) ($galley->getData('submissionFileId') ?? 0);
+            if ($fileId > 0) {
+                if (isset($this->galleyFileCache[$fileId])) {
+                    $cachedFile = $this->galleyFileCache[$fileId];
+                    $mimetype = $cachedFile['mimetype'];
+                    $relPath = ltrim($cachedFile['path'], "/\\");
+                    if ($relPath !== '' && $this->filesDir !== '') {
+                        $fullPath = $this->filesDir . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $relPath);
+                        if (@is_file($fullPath)) {
+                            $bytes = @filesize($fullPath);
+                            $size = $bytes !== false ? (int) $bytes : null;
                         }
-                    } catch (\Throwable $e) {
-                        $size = null;
+                    }
+                } else {
+                    $submissionFile = Repo::submissionFile()->get($fileId);
+                    if ($submissionFile) {
+                        $mimetype = (string) $submissionFile->getData('mimetype');
+                        try {
+                            $fileService ??= app()->get('file');
+                            $file = $fileService->get($submissionFile->getData('fileId'));
+                            if ($file && $fileService->fs->has($file->path)) {
+                                $size = (int) $fileService->fs->fileSize($file->path);
+                            }
+                        } catch (\Throwable $e) {
+                            $size = null;
+                        }
                     }
                 }
             }

@@ -102,8 +102,30 @@ class IndexingReadinessHandler extends Handler
         if (function_exists('set_time_limit')) {
             @set_time_limit(300);
         }
+        $this->closeSession();
+
+        $submissionIdsParam = $request->getUserVar('submissionIds');
+        $submissionIdParam = $request->getUserVar('submissionId');
+        $submissionIds = null;
+        if ($submissionIdsParam !== null && $submissionIdsParam !== '') {
+            $rawIds = is_array($submissionIdsParam) ? $submissionIdsParam : explode(',', (string) $submissionIdsParam);
+            $submissionIds = array_slice(
+                array_values(array_filter(array_map('intval', $rawIds), fn (int $id): bool => $id > 0)),
+                0,
+                100
+            );
+        } elseif ($submissionIdParam !== null && (int) $submissionIdParam > 0) {
+            $submissionIds = [(int) $submissionIdParam];
+        }
+
+        $limitParam = $request->getUserVar('limit');
+        $limit = ($limitParam !== null && (int) $limitParam > 0)
+            ? min(200, max(1, (int) $limitParam))
+            : null;
+        $offset = max(0, (int) $request->getUserVar('offset'));
+
         $collector = new ReadinessCollector($request);
-        return $this->json($collector->collect());
+        return $this->json($collector->collect($limit, $offset, $submissionIds));
     }
 
     /**
@@ -115,6 +137,7 @@ class IndexingReadinessHandler extends Handler
      */
     public function pdf($args, $request)
     {
+        $this->closeSession();
         $context = $request->getContext();
         $galley = Repo::galley()->get((int) ($args[0] ?? 0));
         $publication = $galley ? Repo::publication()->get((int) $galley->getData('publicationId')) : null;
@@ -148,6 +171,7 @@ class IndexingReadinessHandler extends Handler
         if ($error = $this->checkPost($request)) {
             return $error;
         }
+        $this->closeSession();
         $body = $this->jsonBody();
         $applier = $this->makeApplier($request);
         try {
@@ -174,6 +198,7 @@ class IndexingReadinessHandler extends Handler
      */
     public function history($args, $request)
     {
+        $this->closeSession();
         $log = new ChangeLog((int) $request->getContext()->getId());
         return $this->json(['entries' => array_slice($log->all(), 0, 300)]);
     }
@@ -189,6 +214,7 @@ class IndexingReadinessHandler extends Handler
         if ($error = $this->checkPost($request)) {
             return $error;
         }
+        $this->closeSession();
         $body = $this->jsonBody();
         $applier = $this->makeApplier($request);
         try {
@@ -200,6 +226,13 @@ class IndexingReadinessHandler extends Handler
             return $this->json(['error' => __('plugins.generic.indexingReadiness.error.server', ['message' => $e->getMessage()])], 500);
         }
         return $this->json($result);
+    }
+
+    protected function closeSession(): void
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
     }
 
     protected function makeApplier(Request $request): ChangeApplier

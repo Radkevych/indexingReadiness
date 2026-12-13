@@ -476,7 +476,7 @@ class ChangeApplier
             'kept' => count($kept),
         ]);
 
-        return ['restored' => $restored, 'kept' => $kept, 'deposit' => $depositStatus];
+        return ['restored' => $restored, 'kept' => $kept, 'deposit' => $depositStatus, 'submissionId' => (int) $submission->getId()];
     }
 
     /**
