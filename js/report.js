@@ -56,6 +56,7 @@
 	var DOI_STATUS = { UNREGISTERED: 1, SUBMITTED: 2, REGISTERED: 3, ERROR: 4, STALE: 5 };
 	var READY = 85;
 	var TOP_LIMIT = 3;
+	var ARTICLES_PAGE = 50;
 
 	var state = {
 		data: null,
@@ -68,12 +69,23 @@
 		results: {},
 		history: null, showHistory: false, historyOpen: {}, historyLimit: 0, confirmRollback: null,
 		deposit: true, confirmAll: false, showAllTop: false,
-		running: '', progress: '', notice: '',
-		filter: 'all', system: 'all', query: '', open: {}, selected: {}, confirmBatch: false
+		onlyUnchecked: false, cacheStale: false,
+		running: '', cancelling: false, progress: '', notice: '',
+		filter: 'all', issue: 'all', system: 'all', query: '', articleLimit: 0,
+		open: {}, selected: {}, confirmBatch: false
 	};
 
 	var STORAGE_KEY = 'indexingReadiness:' + (cfg.dataUrl || '');
+	var DATA_CACHE_KEY = STORAGE_KEY + ':data';
+	var IDB_NAME = 'indexingReadinessCache';
+	var IDB_STORE = 'reportData';
 	var STORAGE_TTL = 24 * 3600 * 1000;
+	var dataCachedAt = 0;
+	var dataMeta = null;
+	var cancelRun = false;
+
+	function CancelledError() { this.name = 'CancelledError'; }
+	function checkCancel() { if (cancelRun) { throw new CancelledError(); } }
 
 	// ------------------------------------------------------------------
 	// Допоміжні функції
@@ -122,6 +134,84 @@
 				if (c[k] != null) { state[k] = c[k]; }
 			});
 		} catch (e) { /* пошкоджений кеш */ }
+	}
+
+	function openDataDb() {
+		return new Promise(function (resolve, reject) {
+			if (typeof indexedDB === 'undefined') { reject(new Error('no-idb')); return; }
+			var req = indexedDB.open(IDB_NAME, 1);
+			req.onupgradeneeded = function () {
+				var db = req.result;
+				if (!db.objectStoreNames.contains(IDB_STORE)) {
+					db.createObjectStore(IDB_STORE);
+				}
+			};
+			req.onsuccess = function () { resolve(req.result); };
+			req.onerror = function () { reject(req.error || new Error('idb-open')); };
+		});
+	}
+
+	async function idbGet(key) {
+		var db = await openDataDb();
+		return new Promise(function (resolve, reject) {
+			var result = null;
+			var tx = db.transaction(IDB_STORE, 'readonly');
+			var req = tx.objectStore(IDB_STORE).get(key);
+			req.onsuccess = function () { result = req.result || null; };
+			tx.oncomplete = function () { db.close(); resolve(result); };
+			tx.onerror = function () { db.close(); reject(tx.error || new Error('idb-get')); };
+		});
+	}
+
+	async function idbSet(key, value) {
+		var db = await openDataDb();
+		return new Promise(function (resolve, reject) {
+			var tx = db.transaction(IDB_STORE, 'readwrite');
+			tx.objectStore(IDB_STORE).put(value, key);
+			tx.oncomplete = function () { db.close(); resolve(); };
+			tx.onerror = function () { db.close(); reject(tx.error || new Error('idb-set')); };
+		});
+	}
+
+	async function saveDataCache() {
+		if (!state.data) { return; }
+		var payload = {
+			savedAt: dataCachedAt || Date.now(),
+			meta: dataMeta || (state.data && state.data.meta) || null,
+			data: state.data,
+			robots: state.robots || null,
+			oai: state.oai || null,
+			history: state.history || null
+		};
+		try {
+			await idbSet(DATA_CACHE_KEY, payload);
+			return;
+		} catch (e) { /* IndexedDB недоступний, пробуємо localStorage */ }
+		try {
+			localStorage.setItem(DATA_CACHE_KEY, JSON.stringify(payload));
+		} catch (e) { /* сховище недоступне або переповнене */ }
+	}
+
+	async function loadDataCache() {
+		var c = null;
+		try {
+			c = await idbGet(DATA_CACHE_KEY);
+		} catch (e) { c = null; }
+		if (!c) {
+			try {
+				c = JSON.parse(localStorage.getItem(DATA_CACHE_KEY) || 'null');
+			} catch (e) { c = null; }
+		}
+		if (!c || !c.data || !Array.isArray(c.data.articles)) {
+			return false;
+		}
+		dataCachedAt = c.savedAt || 0;
+		dataMeta = c.meta || (c.data && c.data.meta) || null;
+		state.data = c.data;
+		if (c.robots !== undefined) { state.robots = c.robots; }
+		if (c.oai !== undefined) { state.oai = c.oai; }
+		if (c.history !== undefined) { state.history = c.history; }
+		return true;
 	}
 
 	function postJson(url, body) {
@@ -572,33 +662,48 @@
 			return r.json();
 		});
 	}
-	async function runCrossref() {
+	async function runCrossref(onlyIds) {
+		var partial = !!(onlyIds || state.onlyUnchecked);
 		var dois = [];
-		state.data.articles.forEach(function (a) { if (a.doi && dois.indexOf(a.doi.toLowerCase()) === -1) { dois.push(a.doi.toLowerCase()); } });
-		var res = {}, missing = [], size = 20;
-		for (var i = 0; i < dois.length; i += size) {
-			var chunk = dois.slice(i, i + size), batch = chunk.filter(function (d) { return d.indexOf(',') === -1; });
-			progress('Crossref: ' + Math.min(i + size, dois.length) + L(' з ', ' of ') + dois.length);
-			try {
-				var j = await getJson(crUrl('works', ['filter=' + batch.map(function (d) { return 'doi:' + encodeURIComponent(d); }).join(','), 'rows=' + size, CR_SELECT]));
-				((j.message && j.message.items) || []).forEach(function (it) { res[String(it.DOI).toLowerCase()] = crSummary(it); });
-			} catch (e) {
-				batch.forEach(function (d) { res[d] = { error: String(e) }; });
+		state.data.articles.forEach(function (a) {
+			if (!a.doi) { return; }
+			if (onlyIds && !onlyIds[a.id]) { return; }
+			var key = a.doi.toLowerCase();
+			if (!onlyIds && state.onlyUnchecked && Object.prototype.hasOwnProperty.call(state.crossref, key) && !(state.crossref[key] && state.crossref[key].error)) { return; }
+			if (dois.indexOf(key) === -1) { dois.push(key); }
+		});
+		var res = partial ? Object.assign({}, state.crossref) : {};
+		var missing = [], size = 20;
+		try {
+			for (var i = 0; i < dois.length; i += size) {
+				checkCancel();
+				var chunk = dois.slice(i, i + size), batch = chunk.filter(function (d) { return d.indexOf(',') === -1; });
+				progress('Crossref: ' + Math.min(i + size, dois.length) + L(' з ', ' of ') + dois.length);
+				try {
+					var j = await getJson(crUrl('works', ['filter=' + batch.map(function (d) { return 'doi:' + encodeURIComponent(d); }).join(','), 'rows=' + size, CR_SELECT]));
+					((j.message && j.message.items) || []).forEach(function (it) { res[String(it.DOI).toLowerCase()] = crSummary(it); });
+				} catch (e) {
+					batch.forEach(function (d) { res[d] = { error: String(e) }; });
+				}
+				chunk.forEach(function (d) { if (!(d in res)) { missing.push(d); } });
+				await sleep(300);
 			}
-			chunk.forEach(function (d) { if (!(d in res)) { missing.push(d); } });
-			await sleep(300);
+			for (var k = 0; k < missing.length; k++) {
+				checkCancel();
+				progress(L('Crossref, уточнення: ', 'Crossref, follow-up: ') + (k + 1) + L(' з ', ' of ') + missing.length);
+				try {
+					var one = await getJson(crUrl('works/' + encodeURIComponent(missing[k]), []));
+					res[missing[k]] = one.notFound ? null : crSummary(one.message || {});
+				} catch (e) { res[missing[k]] = { error: String(e) }; }
+				await sleep(200);
+			}
+		} finally {
+			state.crossref = res;
+			if (dois.length || !partial) {
+				state.crossrefCheckedAt = new Date().toISOString();
+			}
+			saveCache();
 		}
-		for (var k = 0; k < missing.length; k++) {
-			progress(L('Crossref, уточнення: ', 'Crossref, follow-up: ') + (k + 1) + L(' з ', ' of ') + missing.length);
-			try {
-				var one = await getJson(crUrl('works/' + encodeURIComponent(missing[k]), []));
-				res[missing[k]] = one.notFound ? null : crSummary(one.message || {});
-			} catch (e) { res[missing[k]] = { error: String(e) }; }
-			await sleep(200);
-		}
-		state.crossref = res;
-		state.crossrefCheckedAt = new Date().toISOString();
-		saveCache();
 	}
 
 	function checkPage(a) {
@@ -618,24 +723,39 @@
 	async function pool(list, n, fn) {
 		var index = 0;
 		async function worker() {
-			while (index < list.length) { await fn(list[index++]); }
+			while (index < list.length) {
+				checkCancel();
+				await fn(list[index++]);
+			}
 		}
 		var ws = [];
 		for (var w = 0; w < n; w++) { ws.push(worker()); }
 		await Promise.all(ws);
 	}
 
-	async function runPages() {
-		var list = state.data.articles.filter(function (a) { return a.url && !a.loadError; }), res = {}, done = 0;
-		await pool(list, 3, async function (a) {
-			res[a.id] = await checkPage(a);
-			done++;
-			progress(L('Сторінки статей: ', 'Article pages: ') + done + L(' з ', ' of ') + list.length);
-			await sleep(150);
+	async function runPages(onlyIds) {
+		var partial = !!(onlyIds || state.onlyUnchecked);
+		var list = state.data.articles.filter(function (a) {
+			if (!a.url || a.loadError) { return false; }
+			if (onlyIds && !onlyIds[a.id]) { return false; }
+			if (!onlyIds && state.onlyUnchecked && Object.prototype.hasOwnProperty.call(state.pages, a.id) && !(state.pages[a.id] && state.pages[a.id].error)) { return false; }
+			return true;
 		});
-		state.pages = res;
-		state.pagesCheckedAt = new Date().toISOString();
-		saveCache();
+		var res = partial ? Object.assign({}, state.pages) : {}, done = 0;
+		try {
+			await pool(list, 3, async function (a) {
+				res[a.id] = await checkPage(a);
+				done++;
+				progress(L('Сторінки статей: ', 'Article pages: ') + done + L(' з ', ' of ') + list.length);
+				await sleep(150);
+			});
+		} finally {
+			state.pages = res;
+			if (list.length || !partial) {
+				state.pagesCheckedAt = new Date().toISOString();
+			}
+			saveCache();
+		}
 	}
 
 	function pdfGalley(a) {
@@ -655,15 +775,27 @@
 	}
 
 	async function runPdf(onlyIds) {
-		var list = state.data.articles.filter(function (a) { return !a.loadError && pdfGalley(a) && (!onlyIds || onlyIds[a.id]); });
-		var done = 0;
-		await pool(list, 2, async function (a) {
-			await analyzePdf(a);
-			done++;
-			progress(L('PDF-файли: ', 'PDF files: ') + done + L(' з ', ' of ') + list.length);
+		var partial = !!(onlyIds || state.onlyUnchecked);
+		var list = state.data.articles.filter(function (a) {
+			if (a.loadError || !pdfGalley(a)) { return false; }
+			if (onlyIds && !onlyIds[a.id]) { return false; }
+			if (!onlyIds && state.onlyUnchecked && Object.prototype.hasOwnProperty.call(state.pdf, a.id) && !(state.pdf[a.id] && state.pdf[a.id].error)) { return false; }
+			return true;
 		});
-		state.pdfCheckedAt = new Date().toISOString();
-		saveCache();
+		if (!partial) { state.pdf = {}; }
+		var done = 0;
+		try {
+			await pool(list, 2, async function (a) {
+				await analyzePdf(a);
+				done++;
+				progress(L('PDF-файли: ', 'PDF files: ') + done + L(' з ', ' of ') + list.length);
+			});
+		} finally {
+			if (list.length || !partial) {
+				state.pdfCheckedAt = new Date().toISOString();
+			}
+			saveCache();
+		}
 	}
 
 	// ------------------------------------------------------------------
@@ -885,20 +1017,28 @@
 	function firstValue(o) { var k = keys(o); return k.length ? o[k[0]] : ''; }
 	function firstEnglish(o) { var k = keys(o).filter(isEnglish); return k.length ? o[k[0]] : ''; }
 
-	async function runProposals(onlyIds) {
+	async function runProposals(onlyIds, keepFilter) {
 		var j = state.data.journal, arts = state.data.articles.filter(function (a) { return !a.loadError && (!onlyIds || onlyIds.indexOf(a.id) !== -1); });
 		var need = {};
 		arts.forEach(function (a) { if (pdfGalley(a) && needsPdf(a, j) && !state.parsed[a.id]) { need[a.id] = true; } });
 		if (keys(need).length) { await runPdf(need); }
 		if (!onlyIds) { state.proposals = {}; }
-		for (var i = 0; i < arts.length; i++) {
-			delete state.proposals[arts[i].id];
-			progress(L('Доповнення: ', 'Additions: ') + (i + 1) + L(' з ', ' of ') + arts.length + L(' (PDF, ORCID, ROR)', ' (PDF, ORCID, ROR)'));
-			var list = await proposalsFor(arts[i], j);
-			if (list.length) { state.proposals[arts[i].id] = list; }
+		try {
+			for (var i = 0; i < arts.length; i++) {
+				checkCancel();
+				delete state.proposals[arts[i].id];
+				progress(L('Доповнення: ', 'Additions: ') + (i + 1) + L(' з ', ' of ') + arts.length + L(' (PDF, ORCID, ROR)', ' (PDF, ORCID, ROR)'));
+				var list = await proposalsFor(arts[i], j);
+				if (list.length) { state.proposals[arts[i].id] = list; }
+			}
+		} finally {
+			state.proposalsReady = true;
+			if (!keepFilter) {
+				openProposals();
+			} else if (onlyIds && onlyIds.length === 1) {
+				state.open[onlyIds[0]] = true;
+			}
 		}
-		state.proposalsReady = true;
-		openProposals();
 	}
 
 	/** Показує в списку статей лише ті, де знайдено дані, і розгортає їх. */
@@ -950,33 +1090,56 @@
 	}
 
 	async function applyFor(ids) {
-		var okCount = 0, skipCount = 0, errors = 0, dep = { queued: 0, unregistered: 0, stale: 0 };
-		for (var i = 0; i < ids.length; i++) {
-			var a = state.data.articles.filter(function (x) { return x.id === ids[i]; })[0];
-			var ops = a ? buildOps(a) : [];
-			if (!ops.length) { continue; }
-			progress(L('Запис змін: ', 'Saving changes: ') + (i + 1) + L(' з ', ' of ') + ids.length);
-			try {
-				var r = await postJson(cfg.applyUrl, { submissionId: a.id, ops: ops, deposit: state.deposit, source: 'indexingReadiness' });
-				state.results[a.id] = r;
-				okCount += (r.applied || []).length;
-				skipCount += (r.skipped || []).length;
-				if ((r.applied || []).length) {
-					delete state.proposals[a.id];
-					if (r.deposit === 'queued') { dep.queued++; }
-					else if (r.deposit === 'unregistered') { dep.unregistered++; }
-					else if (a.doi) { dep.stale++; }
+		var okCount = 0, skipCount = 0, errors = 0, dep = { queued: 0, unregistered: 0, stale: 0 }, changedIds = [];
+		try {
+			for (var i = 0; i < ids.length; i++) {
+				checkCancel();
+				var a = state.data.articles.filter(function (x) { return x.id === ids[i]; })[0];
+				var ops = a ? buildOps(a) : [];
+				if (!ops.length) { continue; }
+				progress(L('Запис змін: ', 'Saving changes: ') + (i + 1) + L(' з ', ' of ') + ids.length);
+				try {
+					var r = await postJson(cfg.applyUrl, { submissionId: a.id, ops: ops, deposit: state.deposit, source: 'indexingReadiness' });
+					state.results[a.id] = r;
+					okCount += (r.applied || []).length;
+					skipCount += (r.skipped || []).length;
+					if ((r.applied || []).length) {
+						changedIds.push(a.id);
+						delete state.proposals[a.id];
+						if (r.deposit === 'queued') { dep.queued++; }
+						else if (r.deposit === 'unregistered') { dep.unregistered++; }
+						else if (a.doi) { dep.stale++; }
+					}
+				} catch (e) {
+					state.results[a.id] = { error: e.message };
+					errors++;
 				}
-			} catch (e) {
-				state.results[a.id] = { error: e.message };
-				errors++;
 			}
+		} finally {
+			if (changedIds.length) {
+				await refreshArticles(changedIds);
+			}
+			await loadHistory().catch(function () { state.history = null; });
+			await saveDataCache();
 		}
-		await reloadData();
-		await loadHistory().catch(function () { state.history = null; });
 		state.notice = L('Записано значень: ', 'Values saved: ') + okCount
 			+ (skipCount ? L('; пропущено: ', '; skipped: ') + skipCount : '')
 			+ (errors ? L('; помилок: ', '; errors: ') + errors : '') + '. ' + depositSummary(dep);
+	}
+
+	async function redepositOne(id) {
+		progress(L('Надсилання оновлення до Crossref…', 'Queueing Crossref update…'));
+		var r = await postJson(cfg.depositUrl, { submissionId: id });
+		if (r.deposit === 'queued') {
+			state.notice = depositSummary({ queued: 1, unregistered: 0, stale: 0 });
+		} else if (r.deposit === 'unregistered') {
+			state.notice = depositSummary({ queued: 0, unregistered: 1, stale: 0 });
+		} else if (r.deposit === 'no-agency') {
+			state.notice = L('Не налаштовано агентство реєстрації DOI.', 'No DOI registration agency is configured.');
+		} else {
+			state.notice = L('Для статті немає DOI.', 'The article has no DOI.');
+		}
+		await refreshArticles([id]);
 	}
 
 	async function loadHistory() {
@@ -989,14 +1152,182 @@
 		var dep = { queued: r.deposit === 'queued' ? 1 : 0, unregistered: r.deposit === 'unregistered' ? 1 : 0, stale: 0 };
 		state.notice = L('Повернуто полів: ', 'Fields restored: ') + (r.restored || []).length
 			+ ((r.kept || []).length ? L('; залишено без змін (поле пізніше змінено вручну): ', '; left unchanged (the field was edited manually later): ') + r.kept.length : '') + '. ' + depositSummary(dep);
-		await reloadData();
+		if (r.submissionId) {
+			await refreshArticles([r.submissionId]);
+		} else {
+			await reloadData();
+		}
 		await loadHistory();
+		await saveDataCache();
 	}
 
-	function reloadData() {
-		return fetch(cfg.dataUrl, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
-			.then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })
-			.then(function (d) { state.data = d; });
+	var DATA_BATCH = 60;
+
+	function appendQuery(url, query) {
+		return url + (url.indexOf('?') === -1 ? '?' : '&') + query;
+	}
+
+	function setInitialLoadingText(text) {
+		var el = app.querySelector('.rg-muted');
+		if (el && !state.data) { el.textContent = text; }
+	}
+
+	async function fetchArticlesByIds(ids, showProgress) {
+		var byId = {};
+		var latestMeta = null;
+		for (var i = 0; i < ids.length; i += DATA_BATCH) {
+			var batch = ids.slice(i, i + DATA_BATCH);
+			var url = appendQuery(cfg.dataUrl, 'submissionIds=' + batch.join(','));
+			var r = await fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+			if (!r.ok) { throw new Error('HTTP ' + r.status); }
+			var res = await r.json();
+			if (!Array.isArray(res.articles)) { throw new Error('Invalid article data'); }
+			res.articles.forEach(function (a) { byId[a.id] = a; });
+			if (res.meta) { latestMeta = res.meta; }
+			if (showProgress && ids.length > DATA_BATCH) {
+				var loaded = Math.min(i + batch.length, ids.length);
+				progress(L('Оновлення змінених статей… ', 'Updating changed articles… ') + loaded + ' / ' + ids.length);
+			}
+		}
+		return { byId: byId, meta: latestMeta };
+	}
+
+	async function refreshArticles(ids) {
+		if (!ids.length || !state.data || !Array.isArray(state.data.articles)) {
+			return reloadData();
+		}
+		var fetched;
+		try {
+			fetched = await fetchArticlesByIds(ids, false);
+		} catch (e) {
+			return reloadData();
+		}
+		state.data.articles = state.data.articles.map(function (a) { return fetched.byId[a.id] || a; });
+		if (fetched.meta) {
+			dataMeta = fetched.meta;
+			state.data.meta = fetched.meta;
+		}
+		dataCachedAt = Date.now();
+		state.cacheStale = false;
+		await saveDataCache();
+	}
+
+	async function syncData() {
+		if (!state.data || !Array.isArray(state.data.articles)) {
+			return reloadData();
+		}
+		var r = await fetch(appendQuery(cfg.dataUrl, 'sync=1'), { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+		if (!r.ok) { return reloadData(); }
+		var manifest = await r.json();
+		if (!manifest || !Array.isArray(manifest.versions) || !manifest.journal) {
+			return reloadData();
+		}
+
+		var existingById = {};
+		state.data.articles.forEach(function (a) { existingById[a.id] = a; });
+
+		var presentIds = {};
+		var changedIds = [];
+		manifest.versions.forEach(function (entry) {
+			var id = entry[0], ver = entry[1];
+			presentIds[id] = true;
+			var cached = existingById[id];
+			if (!cached || !cached.version || cached.version !== ver) {
+				changedIds.push(id);
+			}
+		});
+
+		if (changedIds.length === manifest.versions.length && manifest.versions.length > DATA_BATCH) {
+			return reloadData();
+		}
+
+		var fetchedById = {};
+		if (changedIds.length) {
+			var fetched = await fetchArticlesByIds(changedIds, true);
+			fetchedById = fetched.byId;
+		}
+
+		keys(existingById).forEach(function (id) {
+			if (!presentIds[id] || fetchedById[id]) {
+				delete state.proposals[id];
+				delete state.parsed[id];
+				delete state.results[id];
+				if (!presentIds[id]) {
+					delete state.selected[id];
+					delete state.open[id];
+				}
+			}
+		});
+
+		var nextArticles = [];
+		manifest.versions.forEach(function (entry) {
+			var art = fetchedById[entry[0]] || existingById[entry[0]];
+			if (art) { nextArticles.push(art); }
+		});
+
+		state.data.generatedAt = manifest.generatedAt || state.data.generatedAt;
+		state.data.journal = manifest.journal;
+		state.data.meta = manifest.meta || state.data.meta;
+		state.data.articles = nextArticles;
+		state.data.total = nextArticles.length;
+		dataMeta = manifest.meta || null;
+		dataCachedAt = Date.now();
+		state.cacheStale = false;
+	}
+
+	async function reloadData() {
+		var offset = 0;
+		var first = null;
+		var articles = [];
+		while (true) {
+			var url = appendQuery(cfg.dataUrl, 'limit=' + DATA_BATCH + '&offset=' + offset);
+			var r = await fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+			if (!r.ok) { throw new Error('HTTP ' + r.status); }
+			var chunk = await r.json();
+			if (!first) { first = chunk; }
+			if (Array.isArray(chunk.articles)) {
+				Array.prototype.push.apply(articles, chunk.articles);
+			}
+			if (chunk.total > 0 && chunk.hasMore) {
+				var msg = L('Завантаження даних про статті… ', 'Loading article data… ') + articles.length + ' / ' + chunk.total;
+				if (state.running) { progress(msg); } else { setInitialLoadingText(msg); }
+				offset += DATA_BATCH;
+			} else {
+				break;
+			}
+		}
+		first.articles = articles;
+		dataCachedAt = Date.now();
+		dataMeta = first.meta || null;
+		state.cacheStale = false;
+		state.data = first;
+	}
+
+	async function checkCacheFreshness() {
+		if (!state.data || !dataMeta) { return; }
+		try {
+			var r = await fetch(appendQuery(cfg.dataUrl, 'meta=1'), { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+			if (!r.ok) { return; }
+			var m = await r.json();
+			if (!m || typeof m.total !== 'number') { return; }
+			if (m.total !== dataMeta.total
+				|| m.latestModified !== dataMeta.latestModified
+				|| (Object.prototype.hasOwnProperty.call(dataMeta, 'latestPubModified') && m.latestPubModified !== dataMeta.latestPubModified)
+				|| m.latestPublished !== dataMeta.latestPublished) {
+				state.cacheStale = true;
+				render();
+			}
+		} catch (e) { /* фонову перевірку ігноруємо */ }
+	}
+
+	async function fetchAllData() {
+		await Promise.all([
+			state.data ? syncData() : reloadData(),
+			checkRobots(),
+			loadHistory().catch(function () { state.history = null; })
+		]);
+		await checkOai();
+		await saveDataCache();
 	}
 
 	// ------------------------------------------------------------------
@@ -1011,22 +1342,37 @@
 
 	async function run(kind, arg) {
 		if (state.running) { return; }
+		cancelRun = false;
+		state.cancelling = false;
 		state.running = kind;
 		state.notice = '';
 		render();
 		try {
 			if (kind === 'all' || kind === 'crossref') { await runCrossref(); }
-			if (kind === 'all' || kind === 'pages') { await runPages(); await checkOai(); }
+			if (kind === 'all' || kind === 'pages') { await runPages(); await checkOai(); await saveDataCache(); }
 			if (kind === 'all' || kind === 'pdf') { await runPdf(); }
 			if (kind === 'proposals') { await runProposals(); }
-			if (kind === 'batch-find') { await runBatch(arg, false); }
-			if (kind === 'batch-auto') { await runBatch(arg, true); }
+			if (kind === 'find-one') { await runProposals([arg], true); }
+			if (kind === 'batch-check') { await runBatch(arg, 'check'); }
+			if (kind === 'batch-find') { await runBatch(arg, 'find'); }
+			if (kind === 'batch-auto') { await runBatch(arg, 'auto'); }
 			if (kind === 'apply') { await applyFor(arg); }
-			if (kind === 'history') { await loadHistory(); state.showHistory = true; }
+			if (kind === 'redeposit') { await redepositOne(arg); }
+			if (kind === 'history') { await loadHistory(); state.showHistory = true; await saveDataCache(); }
 			if (kind === 'rollback') { await rollback(arg); }
+			if (kind === 'refresh') {
+				progress(L('Оновлення даних з OJS…', 'Refreshing data from OJS…'));
+				await fetchAllData();
+			}
 		} catch (e) {
-			state.notice = L('Помилка: ', 'Error: ') + (e.message || e);
+			if (e instanceof CancelledError) {
+				state.notice = L('Зупинено користувачем; зібрані результати збережено.', 'Stopped by user; collected results were kept.');
+			} else {
+				state.notice = L('Помилка: ', 'Error: ') + (e.message || e);
+			}
 		} finally {
+			cancelRun = false;
+			state.cancelling = false;
 			state.running = '';
 			state.progress = '';
 			state.confirmAll = false;
@@ -1091,6 +1437,21 @@
 					'After saving, the DOI gets the “Needs Sync” status; you can deposit it later in the DOIs section or by automatic deposit.')) + '</div>';
 	}
 
+	function needsCrossrefRedeposit(a, issues) {
+		if (!a.doi || a.doiStatus === DOI_STATUS.UNREGISTERED || a.doiStatus === DOI_STATUS.SUBMITTED) { return false; }
+		if (a.doiStatus === DOI_STATUS.STALE || a.doiStatus === DOI_STATUS.ERROR) { return true; }
+		return (issues || []).some(function (i) {
+			return i.id === 'c-no-abstract' || i.id === 'c-no-refs' || i.id === 'c-orcid' || i.id === 'c-aff' || i.id === 'c-license' || i.id === 'c-link';
+		});
+	}
+
+	function redepositBlock(a, issues) {
+		if (!needsCrossrefRedeposit(a, issues)) { return ''; }
+		var dis = state.running ? ' disabled' : '';
+		return '<div class="ir-redeposit"><button type="button" data-redeposit="' + a.id + '"' + dis + '>'
+			+ L('Надіслати оновлення в Crossref', 'Queue Crossref update') + '</button></div>';
+	}
+
 	function proposalBlock(a) {
 		var list = state.proposals[a.id] || [], res = state.results[a.id], html = '';
 		if (res) {
@@ -1146,11 +1507,23 @@
 		});
 	}
 
+	function availableIssues() {
+		var list = [], seen = {};
+		(state.data && state.data.articles || []).forEach(function (a) {
+			if (a.issue && !seen[a.issue]) {
+				seen[a.issue] = true;
+				list.push(a.issue);
+			}
+		});
+		return list;
+	}
+
 	function filterRows(rows) {
 		var qs = state.query.trim().toLowerCase(), sys = state.system;
 		return rows.filter(function (r) {
 			var sc = sys === 'all' ? r.score.min : r.score[sys];
 			var rel = sys === 'all' ? r.issues : r.issues.filter(function (i) { return i.sys[sys]; });
+			if (state.issue !== 'all' && r.a.issue !== state.issue) { return false; }
 			if (state.filter === 'critical' && !rel.some(function (i) { return (sys === 'all' ? i.sev : i.sys[sys]) === 'critical'; })) { return false; }
 			if (state.filter === 'notready' && sc >= READY) { return false; }
 			if (state.filter === 'ready' && sc < READY) { return false; }
@@ -1293,7 +1666,8 @@
 		return '<div class="ir-steps">'
 			+ step(1, L('Перевірити статті', 'Check articles'),
 				L('Аналізує дані OJS, записи Crossref, сторінки статей і PDF-файли. Нічого не змінює.', 'Analyses OJS data, Crossref records, article pages and PDF files. Changes nothing.'),
-				'<button type="button" class="rg-primary" data-run="all"' + dis + '>' + L('Перевірити все', 'Check everything') + '</button>'
+				'<button type="button" class="rg-primary" data-run="all"' + dis + '>' + L('Перевірити все', 'Check everything') + '</button> '
+				+ '<label class="ir-check-inline"><input type="checkbox" data-unchecked="1"' + (state.onlyUnchecked ? ' checked' : '') + dis + '> ' + L('лише неперевірені', 'only unchecked') + '</label>'
 				+ '<details class="ir-more-checks"><summary>' + L('окремі перевірки', 'separate checks') + '</summary>'
 				+ '<button type="button" data-run="crossref"' + dis + '>Crossref</button> '
 				+ '<button type="button" data-run="pages"' + dis + '>' + L('Сторінки й OAI', 'Pages and OAI') + '</button> '
@@ -1323,6 +1697,7 @@
 				'Tick articles to process only them: find missing data, or find and save right away.') + '</span></div>';
 		}
 		html += '<strong>' + L('Вибрано: ', 'Selected: ') + ids.length + '</strong> '
+			+ '<button type="button" data-batch="check"' + dis + '>' + L('Перевірити вибрані', 'Check selected') + '</button> '
 			+ '<button type="button" data-batch="find"' + dis + '>' + L('Знайти дані для вибраних', 'Find data for selected') + '</button> ';
 		if (state.confirmBatch) {
 			html += '<span class="ir-confirm">' + L('Знайти й записати для ' + ids.length + ' ' + P(ids.length, ['статті', 'статей', 'статей'], []) + ' усі значення, крім позначених низькою надійністю?',
@@ -1338,9 +1713,17 @@
 		return html + '</div>';
 	}
 
-	async function runBatch(ids, autoSave) {
+	async function runBatch(ids, mode) {
+		if (mode === 'check') {
+			var map = {};
+			ids.forEach(function (id) { map[id] = true; });
+			await runCrossref(map);
+			await runPages(map);
+			await runPdf(map);
+			return;
+		}
 		await runProposals(ids);
-		if (autoSave) {
+		if (mode === 'auto') {
 			var withProps = ids.filter(function (id) { return (state.proposals[id] || []).some(function (p) { return p.checked; }); });
 			if (withProps.length) { await applyFor(withProps); } else { state.notice = L('Для вибраних статей нових даних не знайдено.', 'No new data found for the selected articles.'); }
 		}
@@ -1360,14 +1743,26 @@
 
 		var html = '<header class="rg-head"><div><h2>' + L('Готовність статей до індексування', 'Indexing readiness of articles') + '</h2>'
 			+ '<p class="rg-muted">' + esc(j.name) + ' · ' + L('дані OJS станом на ', 'OJS data as of ') + esc(fmtDate(d.generatedAt)) + '</p></div>'
-			+ '<div class="ir-head-right"><button type="button" class="rg-link" data-csv="1"' + (total ? '' : ' disabled') + '>' + L('Експорт CSV', 'Export CSV') + '</button> '
+			+ '<div class="ir-head-right"><button type="button" class="rg-link" data-run="refresh"' + dis + '>' + L('Оновити дані', 'Refresh data') + '</button> '
+			+ '<button type="button" class="rg-link" data-csv="1"' + (total ? '' : ' disabled') + '>' + L('Експорт CSV', 'Export CSV') + '</button> '
 			+ '<span class="ir-lang" role="group" aria-label="Language">'
 			+ '<button type="button" data-lang="uk"' + (LANG === 'uk' ? ' class="ir-lang-on" aria-pressed="true"' : '') + '>Українська</button>'
 			+ '<button type="button" data-lang="en"' + (LANG === 'en' ? ' class="ir-lang-on" aria-pressed="true"' : '') + '>English</button></span></div></header>';
 
 		html += stepsBlock(busy, propCount, propArticles);
 
-		if (busy) { html += '<div class="rg-progress"><span class="rg-spinner"></span> <span class="rg-progress-text">' + esc(state.progress || L('Виконується…', 'Working…')) + '</span></div>'; }
+		if (state.cacheStale && !busy) {
+			html += '<div class="rg-note ir-stale">' + L('В OJS з\'явилися нові або змінені статті з моменту кешування.', 'New or updated articles were detected in OJS since this cache was saved.')
+				+ ' <button type="button" class="rg-link" data-run="refresh">' + L('Оновити дані', 'Refresh data') + '</button></div>';
+		}
+		if (busy) {
+			html += '<div class="rg-progress"><span class="rg-spinner"></span> <span class="rg-progress-text">' + esc(state.progress || L('Виконується…', 'Working…')) + '</span>'
+				+ (state.running !== 'refresh' && state.running !== 'redeposit'
+					? '<button type="button" class="ir-stop" data-cancel-run="1"' + (state.cancelling ? ' disabled' : '') + '>'
+						+ (state.cancelling ? L('Зупиняється…', 'Stopping…') : L('Зупинити', 'Stop')) + '</button>'
+					: '')
+				+ '</div>';
+		}
 		if (state.notice) { html += '<div class="rg-note ir-notice">' + esc(state.notice) + '</div>'; }
 
 		if (state.showHistory && state.history) { html += historyBlock(); }
@@ -1427,6 +1822,11 @@
 			html += '</section>';
 		}
 
+		var issues = availableIssues();
+		if (state.issue !== 'all' && issues.indexOf(state.issue) === -1) { state.issue = 'all'; shown = filterRows(rows); }
+		var shownLimit = state.articleLimit || ARTICLES_PAGE;
+		var pageRows = shown.slice(0, shownLimit);
+
 		html += '<section class="rg-section"><h3>' + L('Статті', 'Articles') + '</h3><div class="rg-filters">'
 			+ '<select data-system="1"><option value="all">' + L('Усі системи (найнижчий бал)', 'All services (lowest score)') + '</option>' + SYSTEMS.map(function (s) {
 				return '<option value="' + s.id + '"' + (state.system === s.id ? ' selected' : '') + '>' + esc(s.name) + '</option>';
@@ -1436,19 +1836,25 @@
 				['proposals', L('Зі знайденими даними', 'With found data')], ['selected', L('Вибрані', 'Selected')]].map(function (o) {
 				return '<option value="' + o[0] + '"' + (state.filter === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
 			}).join('') + '</select>'
+			+ (issues.length ? '<select data-issue="1"><option value="all">' + L('Усі випуски', 'All issues') + '</option>' + issues.map(function (iss) {
+				return '<option value="' + esc(iss) + '"' + (state.issue === iss ? ' selected' : '') + '>' + esc(iss) + '</option>';
+			}).join('') + '</select>' : '')
 			+ '<input type="search" data-query="1" placeholder="' + esc(L('Пошук за назвою, DOI, випуском', 'Search by title, DOI, issue')) + '" value="' + esc(state.query) + '">'
-			+ '<span class="rg-muted">' + L('Показано ', 'Showing ') + shown.length + L(' з ', ' of ') + total + '</span></div>';
+			+ '<span class="rg-muted">' + L('Показано ', 'Showing ') + pageRows.length
+			+ (shown.length > pageRows.length ? L(' із ', ' of ') + shown.length : '')
+			+ L(' (усього ', ' (total ') + total + ')</span></div>';
 
 		if (!total) {
 			html += '<p class="rg-muted">' + L('У журналі ще немає опублікованих статей.', 'The journal has no published articles yet.') + '</p>';
 		} else {
 			html += selectionBar(shown);
 			var allSel = shown.length && shown.every(function (r) { return state.selected[r.a.id]; });
-			html += '<table class="rg-table rg-articles"><thead><tr><th class="ir-sel"><input type="checkbox" data-select-all="1" title="' + esc(L('Вибрати всі показані', 'Select all shown')) + '"' + (allSel ? ' checked' : '') + '></th><th>' + L('Стаття', 'Article') + '</th><th>DOI</th>'
+			html += '<table class="rg-table rg-articles"><thead><tr><th class="ir-sel"><input type="checkbox" data-select-all="1" title="' + esc(L('Вибрати всі відфільтровані (' + shown.length + ')', 'Select all filtered (' + shown.length + ')')) + '"' + (allSel ? ' checked' : '') + '></th><th>' + L('Стаття', 'Article') + '</th><th>DOI</th>'
 				+ SYSTEMS.map(function (s) { return '<th class="rg-num" title="' + esc(s.name) + '">' + s.short + '</th>'; }).join('')
 				+ '<th>' + L('Проблеми', 'Problems') + '</th></tr></thead><tbody>';
-			shown.forEach(function (r) {
+			pageRows.forEach(function (r) {
 				var a = r.a, open = !!state.open[a.id], nProps = (state.proposals[a.id] || []).length;
+				var canRedeposit = needsCrossrefRedeposit(a, r.issues);
 				var c = { critical: 0, important: 0, minor: 0 };
 				r.issues.forEach(function (i) { c[i.sev]++; });
 				html += '<tr' + (state.selected[a.id] ? ' class="ir-row-sel"' : '') + '><td class="ir-sel"><input type="checkbox" data-select="' + a.id + '"' + (state.selected[a.id] ? ' checked' : '') + '></td>'
@@ -1459,13 +1865,20 @@
 					+ '<td>' + (c.critical ? badge('critical') + ' ' + c.critical + ' ' : '') + (c.important ? badge('important') + ' ' + c.important + ' ' : '') + (c.minor ? badge('minor') + ' ' + c.minor + ' ' : '')
 					+ (r.issues.length ? '' : '<span class="rg-okline">' + L('Без зауважень', 'No remarks') + '</span> ')
 					+ (nProps ? '<span class="ir-chip ir-chip-prop">' + L('знайдено: ', 'found: ') + nProps + '</span> ' : '')
-					+ ((r.issues.length || nProps || state.results[a.id]) ? '<button type="button" class="rg-link" data-toggle="' + a.id + '">' + (open ? L('згорнути', 'collapse') : L('деталі', 'details')) + '</button>' : '')
+					+ (!a.loadError ? '<button type="button" class="rg-link" data-find-one="' + a.id + '"' + dis + '>' + L('знайти дані', 'find data') + '</button> ' : '')
+					+ ((r.issues.length || nProps || state.results[a.id] || canRedeposit) ? '<button type="button" class="rg-link" data-toggle="' + a.id + '">' + (open ? L('згорнути', 'collapse') : L('деталі', 'details')) + '</button>' : '')
 					+ '</td></tr>';
 				if (open) {
-					html += '<tr class="rg-details"><td></td><td colspan="' + (3 + SYSTEMS.length) + '">' + (r.issues.length ? issueList(r.issues) : '') + proposalBlock(a) + '</td></tr>';
+					html += '<tr class="rg-details"><td></td><td colspan="' + (3 + SYSTEMS.length) + '">' + (r.issues.length ? issueList(r.issues) : '') + redepositBlock(a, r.issues) + proposalBlock(a) + '</td></tr>';
 				}
 			});
 			html += '</tbody></table>';
+			if (shown.length > pageRows.length) {
+				html += '<div class="ir-table-more"><button type="button" class="ir-more" data-articles-more="1">'
+					+ L('▼ Показати ще ', '▼ Show ') + Math.min(ARTICLES_PAGE, shown.length - pageRows.length)
+					+ L(' (із ', ' more (of ') + shown.length + ')</button>'
+					+ '<button type="button" class="rg-link" data-articles-all="1">' + L('Показати всі', 'Show all') + '</button></div>';
+			}
 		}
 		html += '</section>';
 
@@ -1487,17 +1900,23 @@
 			render();
 		});
 		on('[data-run]', 'click', function (b) { run(b.getAttribute('data-run')); });
+		on('[data-cancel-run]', 'click', function () { cancelRun = true; state.cancelling = true; render(); });
+		on('[data-unchecked]', 'change', function (cb) { state.onlyUnchecked = cb.checked; });
 		on('[data-csv]', 'click', function () { exportCsv(filterRows(rows)); });
-		on('[data-filter]', 'change', function (s) { state.filter = s.value; render(); });
-		on('[data-system]', 'change', function (s) { state.system = s.value; render(); });
+		on('[data-filter]', 'change', function (s) { state.filter = s.value; state.articleLimit = 0; render(); });
+		on('[data-issue]', 'change', function (s) { state.issue = s.value; state.articleLimit = 0; render(); });
+		on('[data-system]', 'change', function (s) { state.system = s.value; state.articleLimit = 0; render(); });
 		on('[data-query]', 'input', function (inp) {
 			state.query = inp.value;
+			state.articleLimit = 0;
 			var pos = inp.selectionStart;
 			render();
 			var again = app.querySelector('[data-query]');
 			again.focus();
 			try { again.setSelectionRange(pos, pos); } catch (e) { /* не підтримується */ }
 		});
+		on('[data-articles-more]', 'click', function () { state.articleLimit = (state.articleLimit || ARTICLES_PAGE) + ARTICLES_PAGE; render(); });
+		on('[data-articles-all]', 'click', function () { state.articleLimit = filterRows(rows).length || ARTICLES_PAGE; render(); });
 		on('[data-select]', 'change', function (cb) { state.selected[cb.getAttribute('data-select')] = cb.checked; state.confirmBatch = false; render(); });
 		on('[data-select-all]', 'change', function (cb) {
 			filterRows(rows).forEach(function (r) { state.selected[r.a.id] = cb.checked; });
@@ -1509,9 +1928,12 @@
 			if (v === 'clear') { state.selected = {}; state.confirmBatch = false; render(); }
 			else if (v === 'ask') { state.confirmBatch = true; render(); }
 			else if (v === 'cancel') { state.confirmBatch = false; render(); }
+			else if (v === 'check') { run('batch-check', ids); }
 			else if (v === 'find') { run('batch-find', ids); }
 			else if (v === 'auto') { run('batch-auto', ids); }
 		});
+		on('[data-find-one]', 'click', function (b) { run('find-one', parseInt(b.getAttribute('data-find-one'), 10)); });
+		on('[data-redeposit]', 'click', function (b) { run('redeposit', parseInt(b.getAttribute('data-redeposit'), 10)); });
 		on('[data-top-toggle]', 'click', function () { state.showAllTop = !state.showAllTop; render(); });
 		on('button[data-toggle]', 'click', function (b) { var id = b.getAttribute('data-toggle'); state.open[id] = !state.open[id]; render(); });
 		on('[data-prop]', 'change', function (cb) { var r = propRef(cb.getAttribute('data-prop')); state.proposals[r.a][r.i].checked = cb.checked; render(); });
@@ -1554,13 +1976,21 @@
 	// Старт
 	// ------------------------------------------------------------------
 
-	loadCache();
-	window.addEventListener('resize', fitFrame);
-	Promise.all([reloadData(), checkRobots(), loadHistory().catch(function () { state.history = null; })])
-		.then(function () { return checkOai(); })
-		.then(render)
-		.catch(function (e) {
-			app.innerHTML = '<p class="rg-error">' + L('Не вдалося завантажити дані про статті: ', 'Could not load article data: ') + esc(e.message || e) + '</p>';
-			fitFrame();
-		});
+	async function init() {
+		loadCache();
+		window.addEventListener('resize', fitFrame);
+		var hasCached = await loadDataCache();
+		if (hasCached) {
+			render();
+			checkCacheFreshness();
+			return;
+		}
+		await fetchAllData();
+		render();
+	}
+
+	init().catch(function (e) {
+		app.innerHTML = '<p class="rg-error">' + L('Не вдалося завантажити дані про статті: ', 'Could not load article data: ') + esc(e.message || e) + '</p>';
+		fitFrame();
+	});
 }());

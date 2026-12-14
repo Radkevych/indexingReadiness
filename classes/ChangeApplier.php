@@ -476,7 +476,19 @@ class ChangeApplier
             'kept' => count($kept),
         ]);
 
-        return ['restored' => $restored, 'kept' => $kept, 'deposit' => $depositStatus];
+        return ['restored' => $restored, 'kept' => $kept, 'deposit' => $depositStatus, 'submissionId' => (int) $submission->getId()];
+    }
+
+    /**
+     * Queue a DOI metadata update for one published submission (already-registered DOIs only).
+     */
+    public function depositSubmission(int $submissionId): array
+    {
+        $submission = $this->getSubmission($submissionId);
+        return [
+            'submissionId' => (int) $submission->getId(),
+            'deposit' => $this->deposit($submission),
+        ];
     }
 
     /**
