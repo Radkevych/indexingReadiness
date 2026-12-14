@@ -202,10 +202,10 @@
 				c = JSON.parse(localStorage.getItem(DATA_CACHE_KEY) || 'null');
 			} catch (e) { c = null; }
 		}
-		if (!c || !c.data || !Array.isArray(c.data.articles) || Date.now() - c.savedAt > STORAGE_TTL) {
+		if (!c || !c.data || !Array.isArray(c.data.articles)) {
 			return false;
 		}
-		dataCachedAt = c.savedAt;
+		dataCachedAt = c.savedAt || 0;
 		dataMeta = c.meta || (c.data && c.data.meta) || null;
 		state.data = c.data;
 		if (c.robots !== undefined) { state.robots = c.robots; }
@@ -1172,21 +1172,107 @@
 		if (el && !state.data) { el.textContent = text; }
 	}
 
+	async function fetchArticlesByIds(ids, showProgress) {
+		var byId = {};
+		var latestMeta = null;
+		for (var i = 0; i < ids.length; i += DATA_BATCH) {
+			var batch = ids.slice(i, i + DATA_BATCH);
+			var url = appendQuery(cfg.dataUrl, 'submissionIds=' + batch.join(','));
+			var r = await fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+			if (!r.ok) { throw new Error('HTTP ' + r.status); }
+			var res = await r.json();
+			if (!Array.isArray(res.articles)) { throw new Error('Invalid article data'); }
+			res.articles.forEach(function (a) { byId[a.id] = a; });
+			if (res.meta) { latestMeta = res.meta; }
+			if (showProgress && ids.length > DATA_BATCH) {
+				var loaded = Math.min(i + batch.length, ids.length);
+				progress(L('Оновлення змінених статей… ', 'Updating changed articles… ') + loaded + ' / ' + ids.length);
+			}
+		}
+		return { byId: byId, meta: latestMeta };
+	}
+
 	async function refreshArticles(ids) {
-		if (!ids.length || !state.data || !Array.isArray(state.data.articles) || ids.length > 25) {
+		if (!ids.length || !state.data || !Array.isArray(state.data.articles)) {
 			return reloadData();
 		}
-		var url = appendQuery(cfg.dataUrl, 'submissionIds=' + ids.join(','));
-		var r = await fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
-		if (!r.ok) { return reloadData(); }
-		var res = await r.json();
-		if (!Array.isArray(res.articles)) { return reloadData(); }
-		var byId = {};
-		res.articles.forEach(function (a) { byId[a.id] = a; });
-		state.data.articles = state.data.articles.map(function (a) { return byId[a.id] || a; });
-		if (res.meta) { dataMeta = res.meta; }
+		var fetched;
+		try {
+			fetched = await fetchArticlesByIds(ids, false);
+		} catch (e) {
+			return reloadData();
+		}
+		state.data.articles = state.data.articles.map(function (a) { return fetched.byId[a.id] || a; });
+		if (fetched.meta) {
+			dataMeta = fetched.meta;
+			state.data.meta = fetched.meta;
+		}
+		dataCachedAt = Date.now();
 		state.cacheStale = false;
 		await saveDataCache();
+	}
+
+	async function syncData() {
+		if (!state.data || !Array.isArray(state.data.articles)) {
+			return reloadData();
+		}
+		var r = await fetch(appendQuery(cfg.dataUrl, 'sync=1'), { credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+		if (!r.ok) { return reloadData(); }
+		var manifest = await r.json();
+		if (!manifest || !Array.isArray(manifest.versions) || !manifest.journal) {
+			return reloadData();
+		}
+
+		var existingById = {};
+		state.data.articles.forEach(function (a) { existingById[a.id] = a; });
+
+		var presentIds = {};
+		var changedIds = [];
+		manifest.versions.forEach(function (entry) {
+			var id = entry[0], ver = entry[1];
+			presentIds[id] = true;
+			var cached = existingById[id];
+			if (!cached || !cached.version || cached.version !== ver) {
+				changedIds.push(id);
+			}
+		});
+
+		if (changedIds.length === manifest.versions.length && manifest.versions.length > DATA_BATCH) {
+			return reloadData();
+		}
+
+		var fetchedById = {};
+		if (changedIds.length) {
+			var fetched = await fetchArticlesByIds(changedIds, true);
+			fetchedById = fetched.byId;
+		}
+
+		keys(existingById).forEach(function (id) {
+			if (!presentIds[id] || fetchedById[id]) {
+				delete state.proposals[id];
+				delete state.parsed[id];
+				delete state.results[id];
+				if (!presentIds[id]) {
+					delete state.selected[id];
+					delete state.open[id];
+				}
+			}
+		});
+
+		var nextArticles = [];
+		manifest.versions.forEach(function (entry) {
+			var art = fetchedById[entry[0]] || existingById[entry[0]];
+			if (art) { nextArticles.push(art); }
+		});
+
+		state.data.generatedAt = manifest.generatedAt || state.data.generatedAt;
+		state.data.journal = manifest.journal;
+		state.data.meta = manifest.meta || state.data.meta;
+		state.data.articles = nextArticles;
+		state.data.total = nextArticles.length;
+		dataMeta = manifest.meta || null;
+		dataCachedAt = Date.now();
+		state.cacheStale = false;
 	}
 
 	async function reloadData() {
@@ -1224,7 +1310,10 @@
 			if (!r.ok) { return; }
 			var m = await r.json();
 			if (!m || typeof m.total !== 'number') { return; }
-			if (m.total !== dataMeta.total || m.latestModified !== dataMeta.latestModified || m.latestPublished !== dataMeta.latestPublished) {
+			if (m.total !== dataMeta.total
+				|| m.latestModified !== dataMeta.latestModified
+				|| (Object.prototype.hasOwnProperty.call(dataMeta, 'latestPubModified') && m.latestPubModified !== dataMeta.latestPubModified)
+				|| m.latestPublished !== dataMeta.latestPublished) {
 				state.cacheStale = true;
 				render();
 			}
@@ -1233,7 +1322,7 @@
 
 	async function fetchAllData() {
 		await Promise.all([
-			reloadData(),
+			state.data ? syncData() : reloadData(),
 			checkRobots(),
 			loadHistory().catch(function () { state.history = null; })
 		]);

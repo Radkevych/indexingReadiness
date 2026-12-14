@@ -150,7 +150,7 @@ php lib/pkp/tools/installPluginVersion.php plugins/generic/indexingReadiness/ver
 - The report and all write operations are available only to journal managers with settings access and to site administrators. Write requests are protected by the session CSRF token.
 - PDF files are read through a dedicated route of the plugin, so the analysis does **not** count as downloads in the usage statistics.
 - Requests to the public Crossref, ORCID and ROR APIs are sent by the browser. For Crossref, the journal contact email is passed as the `mailto` parameter recommended by Crossref.
-- Check results are cached in the browser for 24 hours; parsed PDF text is kept in memory only.
+- Article metadata from OJS is cached in the browser (`IndexedDB`) and updated incrementally when articles change; external check results are cached for 24 hours, and parsed PDF text is kept in memory only.
 
 ## Limitations
 

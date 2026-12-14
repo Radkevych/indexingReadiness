@@ -60,21 +60,60 @@ class ReadinessCollector
             $row = $this->baseSubmissionCollector()
                 ->getQueryBuilder()
                 ->select([])
-                ->selectRaw('COUNT(s.submission_id) AS total, MAX(s.last_modified) AS latest_modified, MAX(po.date_published) AS latest_published')
+                ->selectRaw('COUNT(s.submission_id) AS total, MAX(s.last_modified) AS latest_modified, MAX(po.last_modified) AS latest_pub_modified, MAX(po.date_published) AS latest_published')
                 ->reorder()
                 ->first();
             return [
                 'total' => (int) ($row->total ?? 0),
                 'latestModified' => (string) ($row->latest_modified ?? ''),
+                'latestPubModified' => (string) ($row->latest_pub_modified ?? ''),
                 'latestPublished' => (string) ($row->latest_published ?? ''),
             ];
         } catch (\Throwable $e) {
             return [
                 'total' => $this->baseSubmissionCollector()->getCount(),
                 'latestModified' => '',
+                'latestPubModified' => '',
                 'latestPublished' => '',
             ];
         }
+    }
+
+    /**
+     * Lightweight ordered list of published submission IDs and their version
+     * stamps plus current journal settings, used for incremental browser sync.
+     */
+    public function collectSyncManifest(): array
+    {
+        $rows = $this->baseSubmissionCollector()
+            ->getQueryBuilder()
+            ->select(['s.submission_id', 's.last_modified', 'po.last_modified AS pub_last_modified', 'po.publication_id'])
+            ->whereNotNull('po.publication_id')
+            ->get();
+
+        $versions = [];
+        foreach ($rows as $row) {
+            $versions[] = [
+                (int) $row->submission_id,
+                $this->submissionVersion(
+                    $row->last_modified ?? '',
+                    $row->pub_last_modified ?? '',
+                    (int) ($row->publication_id ?? 0)
+                ),
+            ];
+        }
+
+        return [
+            'generatedAt' => date('c'),
+            'journal' => $this->collectJournal(),
+            'meta' => $this->collectMeta(),
+            'versions' => $versions,
+        ];
+    }
+
+    protected function submissionVersion($subModified, $pubModified, int $pubId): string
+    {
+        return (string) ($subModified ?? '') . '|' . (string) ($pubModified ?? '') . '|' . $pubId;
     }
 
     /**
@@ -466,6 +505,11 @@ class ReadinessCollector
         return [
             'id' => (int) $submission->getId(),
             'publicationId' => (int) $publication->getId(),
+            'version' => $this->submissionVersion(
+                $submission->getData('lastModified'),
+                $publication->getData('lastModified'),
+                (int) $publication->getId()
+            ),
             'title' => (string) ($publication->getLocalizedFullTitle(null) ?? ''),
             'titles' => (object) $this->plainLocalized($publication->getData('title')),
             'titleLocales' => array_keys($titles),

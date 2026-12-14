@@ -108,6 +108,9 @@ class IndexingReadinessHandler extends Handler
         if ($request->getUserVar('meta')) {
             return $this->json((new ReadinessCollector($request))->collectMeta());
         }
+        if ($request->getUserVar('sync')) {
+            return $this->json((new ReadinessCollector($request))->collectSyncManifest());
+        }
 
         $submissionIdsParam = $request->getUserVar('submissionIds');
         $submissionIdParam = $request->getUserVar('submissionId');
